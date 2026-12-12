@@ -1069,15 +1069,19 @@ fn remove_tree(p: &Path) -> io::Result<()> {
     fs::remove_dir(p)
 }
 
-/// Moves to the trash as the freedesktop.org trash specification says: the home trash, or the
-/// one at the top of the file system the file is on.
 fn trash(p: &Path) -> io::Result<()> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home().join(".local/share"));
+    trash_in(p, &data)
+}
+
+/// Moves to the trash as the freedesktop.org trash specification says: the home trash, which is
+/// in `data`, or the one at the top of the file system the file is on.
+fn trash_in(p: &Path, data: &Path) -> io::Result<()> {
     let dev = p.symlink_metadata()?.dev();
-    fs::create_dir_all(&data)?;
+    fs::create_dir_all(data)?;
     let (root, recorded) = if data.metadata()?.dev() == dev {
         (data.join("Trash"), p.to_path_buf())
     } else {
@@ -1226,6 +1230,22 @@ mod tests {
         std::os::unix::fs::symlink(d.join("a"), d.join("b/to-a")).unwrap();
         assert_eq!(run(Action::Delete, &[d.join("b")], None).failures(), 0);
         assert!(d.join("a").is_dir() && !d.join("b").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn trashes_to_the_home_trash() {
+        let d = scratch("trash");
+        let (file, trash) = (d.join("100% é.txt"), d.join("data/Trash"));
+        for (text, name) in [("first", "100% é.txt"), ("second", "100% é (2).txt")] {
+            fs::write(&file, text).unwrap();
+            trash_in(&file, &d.join("data")).unwrap();
+            assert!(!file.exists());
+            assert_eq!(fs::read_to_string(trash.join("files").join(name)).unwrap(), text);
+            let info = fs::read_to_string(trash.join("info").join(format!("{name}.trashinfo"))).unwrap();
+            let path = format!("Path={}/100%25%20%C3%A9.txt", d.to_str().unwrap());
+            assert_eq!(info.lines().take(2).collect::<Vec<_>>(), ["[Trash Info]", path.as_str()]);
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 }
