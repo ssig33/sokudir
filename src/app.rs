@@ -1053,6 +1053,7 @@ impl App {
             "cd" => self.go_typed(if arg.is_empty() { "~" } else { arg }),
             "mkdir" => self.create(arg, true),
             "touch" => self.create(arg, false),
+            "open" if !arg.is_empty() => self.open_with(arg),
             "hidden" => self.normal(Key::Char('.')),
             "help" | "h" => self.mode = Mode::Help,
             "sort" if SortKey::parse(arg).is_some() => self.sort_by(SortKey::parse(arg).unwrap()),
@@ -1121,12 +1122,35 @@ impl App {
         if self.listing.entry(i).kind.is_dir() {
             return self.go(target, None);
         }
-        let path = match &target {
-            Loc::Local(p) => Ok(p.clone()),
-            Loc::Smb(s) => self.mount.path(s),
-        };
+        let path = self.real_path(&target);
         if let Err(e) = path.and_then(|p| launch(Command::new("xdg-open").arg(p))) {
             self.message = Some((format!("xdg-open: {}", self.t.io_error(&e)), true));
+        }
+    }
+
+    /// Runs `command`, a program and its arguments separated by spaces, with the targets appended.
+    fn open_with(&mut self, command: &str) {
+        if !self.loc.holds_files() {
+            return self.not_here();
+        }
+        let mut words = command.split_whitespace();
+        let Some(program) = words.next() else { return };
+        let targets = self.targets(1);
+        if targets.is_empty() {
+            return;
+        }
+        let paths: std::io::Result<Vec<PathBuf>> = targets.iter().map(|t| self.real_path(t)).collect();
+        match paths.and_then(|p| launch(Command::new(program).args(words).args(p))) {
+            Ok(()) => self.clear_selection(),
+            Err(e) => self.message = Some((format!("{program}: {}", self.t.io_error(&e)), true)),
+        }
+    }
+
+    /// The path of a file for other programs.
+    fn real_path(&mut self, loc: &Loc) -> std::io::Result<PathBuf> {
+        match loc {
+            Loc::Local(p) => Ok(p.clone()),
+            Loc::Smb(s) => self.mount.path(s),
         }
     }
 

@@ -86,6 +86,7 @@ const HELP_EN: &[(&str, &str)] = &[
     ("R  Ctrl-c", "reload; cancel running jobs"),
     ("Ctrl-n", "new window"),
     ("q ZZ", "quit"),
+    (":open COMMAND", "open the selection or this file with a command"),
     (":cd :mkdir :touch :sort :hidden :q", "commands"),
 ];
 
@@ -112,6 +113,7 @@ const HELP_JA: &[(&str, &str)] = &[
     ("R  Ctrl-c", "再読み込み、実行中の処理を中止"),
     ("Ctrl-n", "新しいウィンドウ"),
     ("q ZZ", "終了"),
+    (":open COMMAND", "選択かこのファイルをコマンドで開く"),
     (":cd :mkdir :touch :sort :hidden :q", "コマンド"),
 ];
 

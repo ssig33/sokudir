@@ -41,7 +41,9 @@ sokudir [DIRECTORY | FILE | smb://[USER@]HOST[/SHARE[/PATH]]]
 | `R` / `Ctrl-c` | reload / cancel running jobs |
 | `Ctrl-n` / `q` `ZZ` | new window / quit |
 
-Commands: `:cd`, `:mkdir`, `:touch`, `:sort name|size|time|type`, `:hidden`, `:q`.
+Commands: `:cd`, `:mkdir`, `:touch`, `:open COMMAND [ARGUMENT...]`, `:sort name|size|time|type`, `:hidden`, `:q`.
+
+`:open` runs the command with the selected files, or the file under the cursor, as its last arguments: `:open mpv --loop`.
 
 Searching and filtering ignore case unless the pattern has an upper-case letter.
 
