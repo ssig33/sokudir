@@ -83,6 +83,13 @@ impl Job {
         }
     }
 
+    /// Notes that an entry is left out. For a move that is a failure, which keeps the source.
+    fn skip(&self, name: &str, why: &str) {
+        if self.action == Action::Move {
+            self.fail(name, why);
+        }
+    }
+
     fn failures(&self) -> usize {
         self.errors.lock().unwrap().1
     }
@@ -418,7 +425,7 @@ impl Ops {
                             job.fail_io(&target, &e, self.t);
                         }
                     }
-                    Kind::LinkDir => {}
+                    Kind::LinkDir => job.skip(&remote.name(), self.t.link_to_dir),
                     _ => {
                         job.plan(item.size);
                         files.push((remote, target, item.size, item.mtime));
@@ -480,6 +487,7 @@ impl Ops {
                 } else if meta.is_dir() {
                     // Links to directories are not followed: they can loop.
                     if from != src && from.is_symlink() {
+                        job.skip(&file_name(&from), self.t.link_to_dir);
                         continue;
                     }
                     if from != src
@@ -489,12 +497,21 @@ impl Ops {
                         continue;
                     }
                     match fs::read_dir(&from) {
-                        Ok(entries) => stack.extend(entries.flatten().map(|e| {
-                            let name = e.file_name();
-                            (from.join(&name), to.join(&name.to_string_lossy()))
-                        })),
+                        Ok(entries) => {
+                            for e in entries {
+                                match e {
+                                    Ok(e) => {
+                                        let name = e.file_name();
+                                        stack.push((from.join(&name), to.join(&name.to_string_lossy())));
+                                    }
+                                    Err(e) => job.skip(&file_name(&from), &self.t.io_error(&e)),
+                                }
+                            }
+                        }
                         Err(e) => job.fail_io(&from, &e, self.t),
                     }
+                } else {
+                    job.skip(&file_name(&from), self.t.special_file);
                 }
             }
             let (ops, j, s) = (self.clone(), job.clone(), share.clone());
@@ -580,7 +597,7 @@ impl Ops {
                             job.fail(&to.name(), &self.t.smb_error(&e));
                         }
                     }
-                    Kind::LinkDir => {}
+                    Kind::LinkDir => job.skip(&from.name(), self.t.link_to_dir),
                     _ => {
                         job.plan(item.size);
                         files.push((from, to, item));
@@ -1165,6 +1182,15 @@ mod tests {
         }
         assert_eq!(run(Action::Copy, &[d.join("src")], Some(&d.join("src/in"))).failures(), 1);
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn only_a_move_fails_for_skipped_entries() {
+        for (action, failures) in [(Action::Copy, 0), (Action::Move, 1)] {
+            let job = Job::new(action);
+            job.skip("link", "why");
+            assert_eq!(job.failures(), failures);
+        }
     }
 
     #[test]
