@@ -77,8 +77,9 @@ impl Job {
         e.1 += 1;
     }
 
+    /// A cancelled copy ends with `Interrupted`, which is no failure. Without a cancel it is one.
     fn fail_io(&self, path: &Path, e: &io::Error, t: &Strings) {
-        if e.kind() != io::ErrorKind::Interrupted {
+        if e.kind() != io::ErrorKind::Interrupted || !self.cancelled() {
             self.fail(&file_name(path), &t.io_error(e));
         }
     }
@@ -865,6 +866,7 @@ async fn upload_file(job: &Job, share: &mut Share, from: &Path, to: &str, meta: 
                 }
                 job.bytes.fetch_add(n as u64, Relaxed);
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => break Err(e.into()),
         }
     };
@@ -1032,8 +1034,11 @@ fn copy_data(job: &Job, mut src: &File, mut dst: &File, size: u64) -> io::Result
                 copied += n as u64;
                 job.bytes.fetch_add(n as u64, Relaxed);
             }
-            _ if copied == 0 => break,
-            _ => return Err(io::Error::last_os_error()),
+            _ => match io::Error::last_os_error() {
+                e if e.kind() == io::ErrorKind::Interrupted => {}
+                _ if copied == 0 => break,
+                e => return Err(e),
+            },
         }
     }
     let mut buf = vec![0; CHUNK];
@@ -1041,10 +1046,12 @@ fn copy_data(job: &Job, mut src: &File, mut dst: &File, size: u64) -> io::Result
         if job.cancelled() {
             return cancelled();
         }
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            return Ok(());
-        }
+        let n = match src.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         dst.write_all(&buf[..n])?;
         job.bytes.fetch_add(n as u64, Relaxed);
     }
@@ -1191,6 +1198,17 @@ mod tests {
             job.skip("link", "why");
             assert_eq!(job.failures(), failures);
         }
+    }
+
+    #[test]
+    fn interruptions_are_failures_unless_cancelled() {
+        let job = Job::new(Action::Move);
+        let e = io::Error::from_raw_os_error(libc::EINTR);
+        job.fail_io(Path::new("f"), &e, strings());
+        assert_eq!(job.failures(), 1);
+        job.cancel.store(true, Relaxed);
+        job.fail_io(Path::new("f"), &e, strings());
+        assert_eq!(job.failures(), 1);
     }
 
     #[test]
