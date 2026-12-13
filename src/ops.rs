@@ -77,9 +77,17 @@ impl Job {
         e.1 += 1;
     }
 
+    /// A cancelled copy ends with `Interrupted`, which is no failure. Without a cancel it is one.
     fn fail_io(&self, path: &Path, e: &io::Error, t: &Strings) {
-        if e.kind() != io::ErrorKind::Interrupted {
+        if e.kind() != io::ErrorKind::Interrupted || !self.cancelled() {
             self.fail(&file_name(path), &t.io_error(e));
+        }
+    }
+
+    /// Notes that an entry is left out. For a move that is a failure, which keeps the source.
+    fn skip(&self, name: &str, why: &str) {
+        if self.action == Action::Move {
+            self.fail(name, why);
         }
     }
 
@@ -418,7 +426,7 @@ impl Ops {
                             job.fail_io(&target, &e, self.t);
                         }
                     }
-                    Kind::LinkDir => {}
+                    Kind::LinkDir => job.skip(&remote.name(), self.t.link_to_dir),
                     _ => {
                         job.plan(item.size);
                         files.push((remote, target, item.size, item.mtime));
@@ -480,6 +488,7 @@ impl Ops {
                 } else if meta.is_dir() {
                     // Links to directories are not followed: they can loop.
                     if from != src && from.is_symlink() {
+                        job.skip(&file_name(&from), self.t.link_to_dir);
                         continue;
                     }
                     if from != src
@@ -489,12 +498,21 @@ impl Ops {
                         continue;
                     }
                     match fs::read_dir(&from) {
-                        Ok(entries) => stack.extend(entries.flatten().map(|e| {
-                            let name = e.file_name();
-                            (from.join(&name), to.join(&name.to_string_lossy()))
-                        })),
+                        Ok(entries) => {
+                            for e in entries {
+                                match e {
+                                    Ok(e) => {
+                                        let name = e.file_name();
+                                        stack.push((from.join(&name), to.join(&name.to_string_lossy())));
+                                    }
+                                    Err(e) => job.skip(&file_name(&from), &self.t.io_error(&e)),
+                                }
+                            }
+                        }
                         Err(e) => job.fail_io(&from, &e, self.t),
                     }
+                } else {
+                    job.skip(&file_name(&from), self.t.special_file);
                 }
             }
             let (ops, j, s) = (self.clone(), job.clone(), share.clone());
@@ -580,7 +598,7 @@ impl Ops {
                             job.fail(&to.name(), &self.t.smb_error(&e));
                         }
                     }
-                    Kind::LinkDir => {}
+                    Kind::LinkDir => job.skip(&from.name(), self.t.link_to_dir),
                     _ => {
                         job.plan(item.size);
                         files.push((from, to, item));
@@ -848,6 +866,7 @@ async fn upload_file(job: &Job, share: &mut Share, from: &Path, to: &str, meta: 
                 }
                 job.bytes.fetch_add(n as u64, Relaxed);
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => break Err(e.into()),
         }
     };
@@ -1015,8 +1034,11 @@ fn copy_data(job: &Job, mut src: &File, mut dst: &File, size: u64) -> io::Result
                 copied += n as u64;
                 job.bytes.fetch_add(n as u64, Relaxed);
             }
-            _ if copied == 0 => break,
-            _ => return Err(io::Error::last_os_error()),
+            _ => match io::Error::last_os_error() {
+                e if e.kind() == io::ErrorKind::Interrupted => {}
+                _ if copied == 0 => break,
+                e => return Err(e),
+            },
         }
     }
     let mut buf = vec![0; CHUNK];
@@ -1024,10 +1046,12 @@ fn copy_data(job: &Job, mut src: &File, mut dst: &File, size: u64) -> io::Result
         if job.cancelled() {
             return cancelled();
         }
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            return Ok(());
-        }
+        let n = match src.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         dst.write_all(&buf[..n])?;
         job.bytes.fetch_add(n as u64, Relaxed);
     }
@@ -1045,15 +1069,19 @@ fn remove_tree(p: &Path) -> io::Result<()> {
     fs::remove_dir(p)
 }
 
-/// Moves to the trash as the freedesktop.org trash specification says: the home trash, or the
-/// one at the top of the file system the file is on.
 fn trash(p: &Path) -> io::Result<()> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home().join(".local/share"));
+    trash_in(p, &data)
+}
+
+/// Moves to the trash as the freedesktop.org trash specification says: the home trash, which is
+/// in `data`, or the one at the top of the file system the file is on.
+fn trash_in(p: &Path, data: &Path) -> io::Result<()> {
     let dev = p.symlink_metadata()?.dev();
-    fs::create_dir_all(&data)?;
+    fs::create_dir_all(data)?;
     let (root, recorded) = if data.metadata()?.dev() == dev {
         (data.join("Trash"), p.to_path_buf())
     } else {
@@ -1168,6 +1196,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_move_fails_for_skipped_entries() {
+        for (action, failures) in [(Action::Copy, 0), (Action::Move, 1)] {
+            let job = Job::new(action);
+            job.skip("link", "why");
+            assert_eq!(job.failures(), failures);
+        }
+    }
+
+    #[test]
+    fn interruptions_are_failures_unless_cancelled() {
+        let job = Job::new(Action::Move);
+        let e = io::Error::from_raw_os_error(libc::EINTR);
+        job.fail_io(Path::new("f"), &e, strings());
+        assert_eq!(job.failures(), 1);
+        job.cancel.store(true, Relaxed);
+        job.fail_io(Path::new("f"), &e, strings());
+        assert_eq!(job.failures(), 1);
+    }
+
+    #[test]
     fn moves_and_deletes() {
         let d = scratch("move");
         fs::create_dir_all(d.join("a/sub")).unwrap();
@@ -1182,6 +1230,22 @@ mod tests {
         std::os::unix::fs::symlink(d.join("a"), d.join("b/to-a")).unwrap();
         assert_eq!(run(Action::Delete, &[d.join("b")], None).failures(), 0);
         assert!(d.join("a").is_dir() && !d.join("b").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn trashes_to_the_home_trash() {
+        let d = scratch("trash");
+        let (file, trash) = (d.join("100% é.txt"), d.join("data/Trash"));
+        for (text, name) in [("first", "100% é.txt"), ("second", "100% é (2).txt")] {
+            fs::write(&file, text).unwrap();
+            trash_in(&file, &d.join("data")).unwrap();
+            assert!(!file.exists());
+            assert_eq!(fs::read_to_string(trash.join("files").join(name)).unwrap(), text);
+            let info = fs::read_to_string(trash.join("info").join(format!("{name}.trashinfo"))).unwrap();
+            let path = format!("Path={}/100%25%20%C3%A9.txt", d.to_str().unwrap());
+            assert_eq!(info.lines().take(2).collect::<Vec<_>>(), ["[Trash Info]", path.as_str()]);
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 }

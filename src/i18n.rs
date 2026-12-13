@@ -52,6 +52,8 @@ strings! {
     read_only: "Read-only file system", "読み取り専用のファイルシステムです";
     not_dir: "Not a directory", "ディレクトリではありません";
     into_itself: "Cannot copy or move a directory into itself", "ディレクトリを自分自身の中へは入れられません";
+    link_to_dir: "Links to directories cannot be moved over SMB", "ディレクトリへのリンクは SMB では移動できません";
+    special_file: "Special files cannot be moved over SMB", "特殊ファイルは SMB では移動できません";
     unreachable: "Server unreachable", "サーバーに接続できません";
     timed_out: "Timed out", "タイムアウトしました";
     in_use: "File is in use", "ファイルは使用中です";
